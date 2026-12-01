@@ -33,7 +33,8 @@ const REPLAY_KEY: [u8; 16] =
 const BLOCK: usize = 8;
 
 /// A sanity cap on the up-front allocation, so a corrupt size field cannot
-/// request gigabytes before inflation even starts.
+/// request gigabytes before inflation even starts, and on the inflated stream
+/// itself.
 const MAX_PREALLOC: usize = 512 * 1024 * 1024;
 
 /// A parsed replay: its arena-info JSON and the decrypted, inflated packet
@@ -178,6 +179,10 @@ impl Replay {
                 Ok(n) => packets.extend_from_slice(&chunk[..n]),
                 Err(_) => break false,
             }
+            // A zlib bomb in a crafted replay; reject rather than truncate.
+            if packets.len() > MAX_PREALLOC {
+                return Err(Error::StreamTooLarge(MAX_PREALLOC));
+            }
         };
         if packets.is_empty() {
             return Err(Error::EmptyStream);
@@ -221,15 +226,18 @@ mod tests {
     fn synthetic(meta: &str, payload: &[u8]) -> Vec<u8> {
         let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         z.write_all(payload).unwrap();
-        let compressed = z.finish().unwrap();
+        wrap(meta, payload.len() as u32, &z.finish().unwrap())
+    }
+
+    fn wrap(meta: &str, decompressed_size: u32, compressed: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&0x11343212u32.to_le_bytes());
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&(meta.len() as u32).to_le_bytes());
         out.extend_from_slice(meta.as_bytes());
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&decompressed_size.to_le_bytes());
         out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
-        out.extend_from_slice(&encrypt(&compressed));
+        out.extend_from_slice(&encrypt(compressed));
         out
     }
 
@@ -253,6 +261,17 @@ mod tests {
         assert!(!replay.stream_complete);
         assert!(!replay.packets.is_empty());
         assert!(payload.starts_with(&replay.packets));
+    }
+
+    #[test]
+    fn a_zlib_bomb_is_rejected() {
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        let zeros = vec![0u8; 1 << 20];
+        for _ in 0..=MAX_PREALLOC >> 20 {
+            z.write_all(&zeros).unwrap();
+        }
+        let file = wrap(META, 16, &z.finish().unwrap()); // the size field lies
+        assert!(matches!(Replay::from_bytes(&file), Err(Error::StreamTooLarge(_))));
     }
 
     #[test]

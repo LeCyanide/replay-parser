@@ -24,7 +24,7 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     /// An integer that does not fit i64, as little-endian two's complement.
-    BigInt(Vec<u8>),
+    BigInt(Rc<[u8]>),
     Float(f64),
     /// Python 2 `str` / Python 3 `bytes`.
     Bytes(Rc<[u8]>),
@@ -36,8 +36,8 @@ pub enum Value {
     Set(Rc<Vec<Value>>),
     /// A reference to a module attribute, usually a class.
     Global {
-        module: String,
-        name: String,
+        module: Rc<str>,
+        name: Rc<str>,
     },
     /// `callable(*args)` that was not evaluated, plus any state `BUILD` set.
     Object {
@@ -111,6 +111,8 @@ pub enum PickleError {
     Malformed { what: &'static str, at: usize },
     #[error("{0} applied to a value of the wrong type")]
     Type(&'static str),
+    #[error("too many {0} for the input size")]
+    TooLarge(&'static str),
 }
 
 /// Stack entries and memo slots share one cell, because pickle memoises a
@@ -152,11 +154,23 @@ struct Machine<'a> {
     pos: usize,
     stack: Vec<Item>,
     memo: Vec<Option<Slot>>,
+    /// Elements left to copy when mutating a container that is shared
+    /// elsewhere. Real pickles never do this; crafted ones can do it once per
+    /// opcode and grow memory quadratically.
+    copy_budget: usize,
 }
 
 pub fn from_slice(data: &[u8]) -> Result<Value, PickleError> {
-    let mut m = Machine { data, pos: 0, stack: Vec::new(), memo: Vec::new() };
+    let mut m = Machine { data, pos: 0, stack: Vec::new(), memo: Vec::new(), copy_budget: data.len() };
     m.run()
+}
+
+/// `Rc::make_mut`, charging the copy it makes of a shared vec to the budget.
+fn make_mut<'v, T: Clone>(rc: &'v mut Rc<Vec<T>>, budget: &mut usize) -> Result<&'v mut Vec<T>, PickleError> {
+    if Rc::strong_count(rc) > 1 {
+        *budget = budget.checked_sub(rc.len()).ok_or(PickleError::TooLarge("copies of shared containers"))?;
+    }
+    Ok(Rc::make_mut(rc))
 }
 
 impl<'a> Machine<'a> {
@@ -220,6 +234,11 @@ impl<'a> Machine<'a> {
     }
     fn memo_put(&mut self, idx: usize) -> Result<(), PickleError> {
         let v = self.top()?.clone();
+        // Real picklers number slots densely from 0; a huge index (LONG_BINPUT
+        // 0xffffffff, PUT -1) would otherwise resize the memo to gigabytes.
+        if idx > self.data.len() {
+            return Err(PickleError::TooLarge("memo slots"));
+        }
         if self.memo.len() <= idx {
             self.memo.resize(idx + 1, None);
         }
@@ -233,16 +252,21 @@ impl<'a> Machine<'a> {
     }
 
     fn append(&mut self, items: Vec<Value>) -> Result<(), PickleError> {
-        match &mut *self.top()?.borrow_mut() {
-            Value::List(l) => Rc::make_mut(l).extend(items),
-            Value::Set(s) => Rc::make_mut(s).extend(items),
+        let budget = &mut self.copy_budget;
+        let top = match self.stack.last() {
+            Some(Item::Val(v)) => v,
+            _ => return Err(PickleError::Underflow(self.pos)),
+        };
+        match &mut *top.borrow_mut() {
+            Value::List(l) => make_mut(l, budget)?.extend(items),
+            Value::Set(s) => make_mut(s, budget)?.extend(items),
             // Lists of objects that define `extend`/`append` (rare) are kept
             // as their constructor call; the appended items are dropped onto a
             // list in their state so nothing is lost.
             Value::Object { state, .. } => {
                 let s = state.get_or_insert_with(|| Rc::new(Value::List(Rc::default())));
                 match Rc::make_mut(s) {
-                    Value::List(l) => Rc::make_mut(l).extend(items),
+                    Value::List(l) => make_mut(l, budget)?.extend(items),
                     _ => return Err(PickleError::Type("APPEND")),
                 }
             }
@@ -258,7 +282,7 @@ impl<'a> Machine<'a> {
         let top = self.top()?.clone();
         let mut target = top.borrow_mut();
         let Value::Dict(d) = &mut *target else { return Err(PickleError::Type("SETITEM")) };
-        let d = Rc::make_mut(d);
+        let d = make_mut(d, &mut self.copy_budget)?;
         // Later keys replace earlier ones, as in Python. Large dicts look
         // hashable keys up through an index, so building one stays linear.
         let mut index: Option<HashMap<Key, usize>> = (d.len() + items.len() / 2 > 16)
@@ -510,14 +534,14 @@ impl<'a> Machine<'a> {
                 b'c' => {
                     let module = self.line_str("GLOBAL module")?.to_owned();
                     let name = self.line_str("GLOBAL name")?.to_owned();
-                    self.push(Value::Global { module, name });
+                    self.push(Value::Global { module: module.into(), name: name.into() });
                 }
                 0x93 => {
                     let name = take(self.pop()?); // STACK_GLOBAL
                     let module = take(self.pop()?);
                     match (module, name) {
                         (Value::Str(module), Value::Str(name)) => {
-                            self.push(Value::Global { module: module.to_string(), name: name.to_string() })
+                            self.push(Value::Global { module, name })
                         }
                         _ => return Err(PickleError::Type("STACK_GLOBAL")),
                     }
@@ -538,7 +562,7 @@ impl<'a> Machine<'a> {
                     let name = self.line_str("INST name")?.to_owned();
                     let args = self.pop_mark()?;
                     self.push(Value::Object {
-                        callable: Rc::new(Value::Global { module, name }),
+                        callable: Rc::new(Value::Global { module: module.into(), name: name.into() }),
                         args: Rc::new(Value::Tuple(Rc::new(args))),
                         state: None,
                     });
@@ -557,12 +581,18 @@ impl<'a> Machine<'a> {
                 }
                 b'b' => {
                     let new_state = take(self.pop()?); // BUILD
-                    match &mut *self.top()?.borrow_mut() {
+                    let budget = &mut self.copy_budget;
+                    let top = match self.stack.last() {
+                        Some(Item::Val(v)) => v,
+                        _ => return Err(PickleError::Underflow(self.pos)),
+                    };
+                    match &mut *top.borrow_mut() {
                         Value::Object { state, .. } => *state = Some(Rc::new(new_state)),
                         // BUILD on a plain dict merges, as `__setstate__` would.
                         Value::Dict(d) => {
                             if let Value::Dict(extra) = new_state {
-                                Rc::make_mut(d).extend(Rc::unwrap_or_clone(extra));
+                                let extra = Rc::unwrap_or_clone(extra);
+                                make_mut(d, budget)?.extend(extra);
                             }
                         }
                         _ => return Err(PickleError::Type("BUILD")),
@@ -595,7 +625,7 @@ fn long_from_bytes(b: &[u8]) -> Value {
         buf[..b.len()].copy_from_slice(b);
         Value::Int(i64::from_le_bytes(buf))
     } else {
-        Value::BigInt(b.to_vec())
+        Value::BigInt(b.into())
     }
 }
 
@@ -606,7 +636,8 @@ fn decimal_to_long(s: &str) -> Option<Value> {
         Some(d) => (true, d),
         None => (false, s.strip_prefix('+').unwrap_or(s)),
     };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    // Conversion below is quadratic; CPython caps int parsing at 4300 digits too.
+    if digits.is_empty() || digits.len() > 4300 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     // Magnitude, little-endian bytes.
@@ -742,5 +773,32 @@ mod tests {
         for input in [&b""[..], b"\x80", b"\x80\x02(", b"\xff", b"\x80\x02h\x05.", b"\x80\x02a."] {
             assert!(from_slice(input).is_err(), "{input:?}");
         }
+    }
+
+    #[test]
+    fn huge_memo_index_is_rejected() {
+        // N, LONG_BINPUT 0xffffffff; PUT -1
+        assert_eq!(from_slice(b"Nr\xff\xff\xff\xff."), Err(PickleError::TooLarge("memo slots")));
+        assert_eq!(from_slice(b"Np-1\n."), Err(PickleError::TooLarge("memo slots")));
+    }
+
+    #[test]
+    fn copying_a_shared_list_is_budgeted() {
+        // L = [], memo 0. Repeat: GET L, N, APPEND, then wrap L in a tuple so
+        // the next APPEND must copy it. Quadratic without the budget.
+        let mut p = b"]q\x00".to_vec();
+        for _ in 0..20_000 {
+            p.extend_from_slice(b"h\x00Na\x85");
+        }
+        p.push(b'.');
+        assert_eq!(from_slice(&p), Err(PickleError::TooLarge("copies of shared containers")));
+    }
+
+    #[test]
+    fn huge_decimal_long_is_rejected() {
+        let mut p = b"L".to_vec();
+        p.extend(std::iter::repeat_n(b'9', 100_000));
+        p.extend_from_slice(b"L\n.");
+        assert!(matches!(from_slice(&p), Err(PickleError::Malformed { what: "LONG", .. })));
     }
 }

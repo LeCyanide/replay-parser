@@ -179,14 +179,23 @@ impl Resources {
         }
         let e = self.files.get(path).ok_or_else(|| Error::new(ErrorKind::NotFound, path.to_owned()))?;
         let mut f = std::fs::File::open(&self.packages[e.package])?;
+        let len = f.metadata()?.len();
+        if e.offset.checked_add(u64::from(e.stored)).is_none_or(|end| end > len) {
+            return Err(bad(format!("{path}: index entry runs past the end of its package")));
+        }
         f.seek(SeekFrom::Start(e.offset))?;
         let mut stored = vec![0; e.stored as usize];
         f.read_exact(&mut stored)?;
         let data = match e.compression {
             0 => stored,
             5 => {
+                // Deflate cannot expand more than ~1032:1, so a larger size is
+                // a lie; and never inflate past the size the index promises.
+                if e.size > stored.len() as u64 * 1032 + 1024 {
+                    return Err(bad(format!("{path}: size or CRC32 does not match the index")));
+                }
                 let mut out = Vec::with_capacity(e.size as usize);
-                flate2::read::DeflateDecoder::new(&stored[..]).read_to_end(&mut out)?;
+                flate2::read::DeflateDecoder::new(&stored[..]).take(e.size + 1).read_to_end(&mut out)?;
                 out
             }
             c => return Err(bad(format!("{path}: compression {c} not supported"))),

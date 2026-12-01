@@ -27,6 +27,10 @@ pub enum GameParamsError {
     Layout(&'static str),
 }
 
+/// Cap on the inflated pickle, so a zlib bomb errors instead of exhausting
+/// memory. Real GameParams inflates to a fraction of this.
+const MAX_PICKLE: u64 = 2 << 30;
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ShipParams {
     pub id: i64,
@@ -197,7 +201,10 @@ impl GameParams {
     pub fn from_data(data: &[u8]) -> Result<Self, GameParamsError> {
         let reversed: Vec<u8> = data.iter().rev().copied().collect();
         let mut pickled = Vec::new();
-        flate2::read::ZlibDecoder::new(&reversed[..]).read_to_end(&mut pickled)?;
+        flate2::read::ZlibDecoder::new(&reversed[..]).take(MAX_PICKLE + 1).read_to_end(&mut pickled)?;
+        if pickled.len() as u64 > MAX_PICKLE {
+            return Err(GameParamsError::Layout("inflates past 2 GiB"));
+        }
         Self::from_pickle(&pickled)
     }
 
