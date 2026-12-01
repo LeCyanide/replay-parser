@@ -189,7 +189,12 @@ pub(crate) fn apply<'a>(
             let mut rest = bits.rest();
             let mut values = Vec::new();
             while !rest.is_empty() {
+                let left = rest.len();
                 values.push(decode(of, &mut rest)?);
+                // A zero-size element type would loop here forever.
+                if rest.len() == left {
+                    return Err(ValueError::ZeroSizeCount(values.len()).into());
+                }
             }
             match end {
                 Some(end) => {
@@ -267,5 +272,15 @@ mod tests {
         let data = [0b0000_0110];
         apply(&ty, &mut v, true, &mut Bits::new(&data), &mut Vec::new()).unwrap();
         assert_eq!(v, Value::List(vec![Value::U64(9)]));
+    }
+
+    #[test]
+    fn zero_size_splice_does_not_loop() {
+        let ty = Type::Array { of: Box::new(Type::FixedDict { allow_none: false, fields: vec![] }), size: None };
+        let mut v = Value::List(vec![]);
+        // 0 (here), slice over len 0 -> width 0, then a trailing byte.
+        let data = [0b0000_0000, 1];
+        let r = apply(&ty, &mut v, true, &mut Bits::new(&data), &mut Vec::new());
+        assert!(matches!(r, Err(NestedError::Value(ValueError::ZeroSizeCount(_)))));
     }
 }

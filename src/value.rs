@@ -76,7 +76,13 @@ pub enum ValueError {
     Short { needed: usize, available: usize },
     #[error("nullable dict flag {0:#x} is neither 0 nor 1")]
     NoneFlag(u8),
+    #[error("{0} elements of a type that takes no bytes")]
+    ZeroSizeCount(usize),
 }
+
+/// Zero-size elements read no input, so a 3-byte count could otherwise expand
+/// into 16M values. Real defs never ask for more than a handful.
+const MAX_ZERO_SIZE_COUNT: usize = 1024;
 
 pub(crate) fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8], ValueError> {
     if input.len() < n {
@@ -144,7 +150,11 @@ pub fn decode<'a>(ty: &'a Type, input: &mut &'a [u8]) -> Result<Value<'a>, Value
             // the reservation so a corrupt count cannot allocate wildly.
             let mut items = Vec::with_capacity(n.min(input.len()));
             for _ in 0..n {
+                let left = input.len();
                 items.push(decode(of, input)?);
+                if input.len() == left && n > MAX_ZERO_SIZE_COUNT {
+                    return Err(ValueError::ZeroSizeCount(n));
+                }
             }
             Value::List(items)
         }
@@ -191,5 +201,13 @@ mod tests {
         assert_eq!(decode(&t, &mut some).unwrap(), Value::Dict(vec![("a", Value::U64(9))]));
         let mut bad: &[u8] = &[2];
         assert_eq!(decode(&t, &mut bad), Err(ValueError::NoneFlag(2)));
+    }
+
+    #[test]
+    fn zero_size_elements_cannot_amplify_a_count() {
+        let empty = Type::FixedDict { allow_none: false, fields: vec![] };
+        let t = Type::Array { of: Box::new(empty), size: None };
+        let mut bomb: &[u8] = &[0xff, 0xff, 0xff, 0xff];
+        assert_eq!(decode(&t, &mut bomb), Err(ValueError::ZeroSizeCount(0xff_ffff)));
     }
 }
