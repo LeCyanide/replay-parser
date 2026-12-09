@@ -89,8 +89,9 @@ Linux.
 
 - Smallest change that does the job; each repo keeps its own style (read its
   README and recent commits).
-- Never commit game files (defs, GameParams, maps, `battle_hud` icons) or
-  other players' replays.
+- Never commit game files (defs, GameParams, `battle_hud` icons) or other
+  players' replays. The one exception is `replay-parser/maps/`: the suite's
+  rendered map images, kept there so the data pack needs no suite checkout.
 - One branch and PR per repo; don't merge without the owner.
 
 ## Progress (2026-11-18, cloud session)

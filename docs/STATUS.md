@@ -53,7 +53,7 @@ events).
   deserializable; one clippy fix; 15.9 entity defs added to the fixture fetch.
 - **Packaging**: `Dockerfile` (Rust build stage → Debian slim with the
   stripped binary), `scripts/build-data.sh` (data directory from a game
-  install plus the suite's map seeds), `docs/DEPLOY.md`. Tested here: the
+  install plus the map images in `maps/`), `docs/DEPLOY.md`. Tested here: the
   build stage's commands in the Rust image, and the runtime image rendering
   a fixture (valid 27 s MP4); the literal `docker build` could not run here
   (no network inside containers), CI runs it.
@@ -148,6 +148,6 @@ events).
 - `WOWS_RENDER_DEBUG=1` prints the detected battle span.
 - Map images and ship data belong to Wargaming; the repo stays private, and
   game files are never committed (fixtures and defs are fetched, the data
-  directory lives outside the repo).
-- The suite's map seeds (`seed/maps/maps.json`, 760 px images) are what the
+  directory lives outside the repo), except the map images in `maps/`.
+- The suite's map seeds (copied into `maps/`, 760 px images) are what the
   renderer uses for backgrounds; `spaceSize` there sets the map scale.
