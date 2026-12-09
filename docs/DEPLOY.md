@@ -47,7 +47,7 @@ One per host, shared by every render (mount it read-only):
 ```text
 data/defs/<key>/            entity definitions per game version (required)
 data/gameparams/<key>.json  ship names and classes (optional but expected)
-data/maps/                  map images (optional; a plain grid without)
+data/maps/                  map images (optional; a plain grid without; copied from this repo's maps/)
 data/fonts/                 fallback fonts (optional; .ttf/.otf/.ttc)
 data/battle_hud/            plane markers and kill icons from the client's gui/battle_hud/ (optional; written by datapack)
 ```
@@ -61,7 +61,7 @@ Build or update it on a machine with the game installed, after every game
 patch:
 
 ```bash
-scripts/build-data.sh "<WoWS install>" <tactics-suite>/seed/maps ./data 15_10_0
+scripts/build-data.sh "<WoWS install>" ./data 15_10_0
 ```
 
 Name each entry after the version (`15_10_0`) so all regional builds of it

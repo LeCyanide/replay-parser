@@ -78,7 +78,7 @@ The data directory:
 ```text
 <data>/defs/<key>/            entity definitions (scripts/: entities.xml, entity_defs/) — required
 <data>/gameparams/<key>.json  GameParams extract and ship names — optional (without it: player names, cruiser marks)
-<data>/maps/maps.json         map images and sizes, in the suite's seed/maps format — optional (plain sea without)
+<data>/maps/maps.json         map images and sizes, from this repo's maps/ — optional (plain sea without)
 <data>/fonts/                 fallback fonts for names Inter lacks (CJK, …) — optional
 <data>/battle_hud/            the client's gui/battle_hud/ plane markers and kill icons — optional (drawn shapes and words without)
 ```
@@ -91,9 +91,10 @@ game install:
 ./target/release/replay-dump datapack <game dir> <data dir> [build] [15_10_0]
 ```
 
-The suite's `seed/maps/` directory works as `<data>/maps` as it is.
-`scripts/build-data.sh` does both for a new game build. The
-data directory holds game files: keep it out of the repository.
+The map images are in this repo's `maps/` (the suite's polished renders,
+refreshed with `scripts/sync-maps.sh`). `scripts/build-data.sh <game dir>
+<data dir> [key]` runs `datapack` and copies `maps/` in, for a new game build.
+The data directory holds game files: keep it out of the repository.
 
 ## Scope: what the parser replaced in the suite
 
